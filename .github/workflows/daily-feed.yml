@@ -1,0 +1,121 @@
+name: Daily ChatGPT feed
+
+on:
+  schedule:
+    # 04:00 UTC = 06:00 (winter) / 07:00 (summer) Europe/Athens,
+    # after the BestPrice XML is generated (~05:30 Athens).
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: daily-feed
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare output folder and fetch currently published feed (for the >20% drop safety)
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          mkdir -p public
+          # Project site URL; for a user site repo (<owner>.github.io) the repo name is not part of the path.
+          if [ "$REPO_NAME" = "$REPO_OWNER.github.io" ]; then
+            PAGES_URL="https://$REPO_OWNER.github.io/chatgpt-products.jsonl.gz"
+          else
+            PAGES_URL="https://$REPO_OWNER.github.io/$REPO_NAME/chatgpt-products.jsonl.gz"
+          fi
+          echo "Previous feed URL: $PAGES_URL"
+          curl -fsSL "$PAGES_URL" -o public/chatgpt-products.jsonl.gz || echo "No previously published feed yet (first run)."
+
+      - name: Build feed from live XMLs
+        run: |
+          python3 xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Noulis" -o public/chatgpt-products.jsonl.gz --report report.json
+
+      - name: Verify output (full schema check on every row; failure keeps the old feed live)
+        run: |
+          python3 - <<'PY'
+          import gzip, json, re
+          from collections import Counter
+          rows = [json.loads(line) for line in gzip.open('public/chatgpt-products.jsonl.gz', 'rt', encoding='utf-8')]
+          assert len(rows) > 1000, f"Suspiciously few rows: {len(rows)}"
+          required = {"item_id","title","description","url","brand","seller_name","image_url","availability","price","target_countries","store_country"}
+          price_re = re.compile(r'^\d+\.\d{2} EUR$')
+          valid_availability = {"in_stock","out_of_stock","pre_order","backorder","unknown"}
+          ids, urls = Counter(), Counter()
+          for r in rows:
+              assert required.issubset(r.keys()), f"Missing fields in {r.get('item_id')}"
+              assert price_re.match(r['price']), f"Bad price format: {r['price']!r} ({r['item_id']})"
+              assert r['availability'] in valid_availability and r['availability'] != 'unknown', f"Bad availability: {r['availability']!r} ({r['item_id']})"
+              assert r['target_countries'] == ["GR"] and r['store_country'] == "GR", f"Bad geo: {r['item_id']}"
+              assert 0 < len(r['title']) <= 150, f"Bad title length: {r['item_id']}"
+              assert 0 < len(r['description']) <= 5000, f"Bad description length: {r['item_id']}"
+              assert r['url'].startswith(('http://','https://')) and r['image_url'].startswith(('http://','https://')), f"Bad URL: {r['item_id']}"
+              for k, v in r.items():
+                  assert not (isinstance(v, str) and v.strip().lower() in ('null','n/a','na','none')), f"Placeholder in {k}: {r['item_id']}"
+              ids[r['item_id']] += 1
+              urls[r['url']] += 1
+          assert all(v == 1 for v in ids.values()), "Duplicate item_id found"
+          assert all(v == 1 for v in urls.values()), "Duplicate url found"
+          print(f"OK: {len(rows)} rows, all schema checks passed")
+          PY
+
+      - name: Add index page
+        run: |
+          cat > public/index.html <<'HTML'
+          <!DOCTYPE html>
+          <html lang="el"><head><meta charset="utf-8"><title>Noulis product feed</title></head>
+          <body><p>ChatGPT Business Hub product feed for noulis.gr: <a href="chatgpt-products.jsonl.gz">chatgpt-products.jsonl.gz</a></p></body></html>
+          HTML
+          touch public/.nojekyll
+
+      - name: Upload report as workflow artifact (not published)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: feed-report
+          path: report.json
+          retention-days: 30
+
+      - name: Configure Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+      # GitHub disables scheduled workflows in public repos after 60 days
+      # without repository activity. A tiny daily commit keeps the schedule alive.
+      # (Whether bot commits always reset that timer is not officially
+      # documented, so the feed URL freshness is also monitored externally.)
+      - name: Keep repository active
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/last-run.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/last-run.txt
+          git diff --cached --quiet || git commit -m "chore: daily feed run $(date -u +%F)"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
