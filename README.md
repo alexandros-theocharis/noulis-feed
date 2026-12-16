@@ -1,10 +1,15 @@
-# Noulis → ChatGPT Business Hub: αυτόματο καθημερινό feed
+# Noulis → ChatGPT Business Hub + Google Merchant: αυτόματα καθημερινά feeds
 
-Μετατρέπει τα δύο live XML του noulis.gr σε feed για το ChatGPT Business Hub και το δημοσιεύει καθημερινά σε σταθερό URL — χωρίς server εταιρείας και χωρίς manual uploads.
+Μετατρέπει τα δύο live XML του noulis.gr σε feeds για το ChatGPT Business Hub και το Google Merchant Center και τα δημοσιεύει καθημερινά σε σταθερά URLs — χωρίς server εταιρείας και χωρίς manual uploads.
 
 - **BestPrice XML** (`https://noulis.gr/feeder/bestprice.xml`): τιμή, διαθεσιμότητα, εικόνες, τίτλος, brand, κατηγορία, SKU, MPN, EAN.
 - **Skroutz XML** (`https://noulis.gr/feeder/skroutz.xml`): **μόνο** description. Το `price_with_vat` δεν χρησιμοποιείται ποτέ.
-- Join σε URL προϊόντος, μετά σε MPN. Έξοδος: `chatgpt-products.jsonl.gz` (JSON Lines, UTF-8, gzip) + `report.json`.
+- Join σε URL προϊόντος, μετά σε MPN. Έξοδοι από τις ίδιες γραμμές:
+  - `chatgpt-products.jsonl.gz` (JSON Lines, UTF-8, gzip) για το ChatGPT Business Hub.
+  - `google-merchant.tsv` (tab-delimited) για το Google Merchant Center — η Google **δεν** δέχεται JSON feeds, δέχεται XML ή delimited text με scheduled fetch από URL.
+  - `report.json` με μετρήσεις και για τα δύο.
+
+Σημειώσεις Google feed: το `mpn` του BestPrice επαναλαμβάνει το SKU και δεν είναι πραγματικός κωδικός κατασκευαστή, οπότε δεν αποστέλλεται ως `[mpn]`· `identifier_exists=yes` μόνο όταν υπάρχει έγκυρο GTIN (checksum). Η αντιστοίχιση `google_product_category` καλύπτει τις κύριες κατηγορίες με επαληθευμένα taxonomy IDs· οι υπόλοιπες αφήνονται κενές για αυτόματη ταξινόμηση της Google.
 
 ## Στήσιμο (μία φορά)
 
@@ -16,6 +21,7 @@
 3. Actions → «Daily ChatGPT feed» → **Run workflow** για το πρώτο τρέξιμο.
 4. Το feed δημοσιεύεται στο `https://<username>.github.io/<repo>/chatgpt-products.jsonl.gz`.
 5. Στο ChatGPT Business Hub: Products → μέθοδος παράδοσης **hosted URL** → βάλε το παραπάνω URL, χώρες Ελλάδα (GR), νόμισμα EUR.
+6. Στο Google Merchant Center: Products → Manage product sources → πηγή τύπου **File (URL)** με URL `https://<username>.github.io/<repo>/google-merchant.tsv`, χώρα Greece, γλώσσα Greek, scheduled fetch καθημερινά. Το παλιό BestPrice XML **δεν** είναι Google format και συνεισφέρει 0 προϊόντα — αντικατάστησέ το.
 
 ## Πώς τρέχει
 
@@ -42,7 +48,7 @@
 ## Τοπικό τρέξιμο (προαιρετικό)
 
 ```bash
-python3 xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Noulis" -o chatgpt-products.jsonl.gz --report report.json
+python3 xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Noulis" -o chatgpt-products.jsonl.gz --google-output google-merchant.tsv --report report.json
 ```
 
 Μόνο standard library Python 3.
