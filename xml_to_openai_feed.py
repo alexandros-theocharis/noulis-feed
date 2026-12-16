@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Convert Noulis BestPrice + Skroutz XML feeds into a ChatGPT Business Hub
+product feed (.jsonl.gz), following developers.openai.com/commerce specs.
+
+Merge rule: price / availability / images / title / brand / category come
+ONLY from BestPrice. Description comes ONLY from Skroutz (its price_with_vat
+is never used). Join on product URL first, then on MPN.
+
+Standard library only. Usage (one line):
+python xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Noulis" -o chatgpt-products.jsonl.gz --report report.json
+"""
+
+import argparse
+import gzip
+import html
+import json
+import os
+import re
+import sys
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+
+VALID_AVAILABILITY = {"in_stock", "out_of_stock", "pre_order", "backorder", "unknown"}
+
+
+def load_xml(source):
+    if source.startswith(("http://", "https://")):
+        req = urllib.request.Request(source, headers={"User-Agent": "noulis-feed-converter/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = resp.read()
+    else:
+        with open(source, "rb") as fh:
+            data = fh.read()
+    return ET.fromstring(data)
+
+
+def text(elem, tag):
+    val = elem.findtext(tag)
+    return val.strip() if val else ""
+
+
+def clean_description(raw, cap=5000):
+    if not raw:
+        return ""
+    no_tags = re.sub(r"<[^>]+>", " ", raw)
+    plain = html.unescape(no_tags)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    if len(plain) > cap:
+        plain = plain[:cap].rsplit(" ", 1)[0].strip()
+    return plain
+
+
+def cap_title(title, cap=150):
+    title = re.sub(r"\s+", " ", title).strip()
+    if len(title) <= cap:
+        return title, False
+    return title[:cap].rsplit(" ", 1)[0].strip(), True
+
+
+def map_availability(greek_text, stock):
+    t = greek_text.lower()
+    if "εξαντλήθηκε" in t or "μη διαθέσιμο" in t:
+        return "out_of_stock"
+    # pre-order must be checked before backorder: "προπαραγγελία"
+    # contains "παραγγελία" as a substring.
+    if "προπαραγγελία" in t or "προ-παραγγελία" in t or "προ παραγγελία" in t:
+        return "pre_order"
+    if "κατόπιν παραγγελίας" in t or "παραγγελία" in t:
+        return "backorder"
+    if "διαθέσιμο" in t:
+        return "in_stock"
+    if stock.upper() == "Y":
+        return "in_stock"
+    if stock.upper() == "N":
+        return "out_of_stock"
+    return ""
+
+
+def format_price(raw, currency):
+    try:
+        value = Decimal(raw.replace(",", "."))
+    except (InvalidOperation, AttributeError):
+        return ""
+    if value <= 0:
+        return ""
+    return f"{value:.2f} {currency}"
+
+
+def valid_gtin(code):
+    code = re.sub(r"\D", "", code or "")
+    if len(code) not in (8, 12, 13, 14):
+        return ""
+    digits = [int(d) for d in code]
+    check = digits[-1]
+    total = 0
+    for i, d in enumerate(reversed(digits[:-1])):
+        total += d * (3 if i % 2 == 0 else 1)
+    if (10 - (total % 10)) % 10 != check:
+        return ""
+    return code
+
+
+def norm_key(value):
+    return re.sub(r"\s+", " ", (value or "")).strip().casefold()
+
+
+def count_existing_rows(path):
+    if not os.path.exists(path):
+        return None
+    try:
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rt", encoding="utf-8") as fh:
+            return sum(1 for line in fh if line.strip())
+    except OSError:
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="BestPrice+Skroutz XML -> ChatGPT Business Hub feed")
+    parser.add_argument("feed", help="BestPrice XML URL or path (primary feed)")
+    parser.add_argument("--description-feed", required=True, help="Skroutz XML URL or path (descriptions only)")
+    parser.add_argument("--seller-name", required=True)
+    parser.add_argument("-o", "--output", default="chatgpt-products.jsonl.gz")
+    parser.add_argument("--report", default="report.json")
+    parser.add_argument("--currency", default="EUR")
+    parser.add_argument("--target-country", default="GR")
+    parser.add_argument("--store-country", default="GR")
+    parser.add_argument("--max-drop-ratio", type=float, default=0.20,
+                        help="Refuse to replace existing output if valid rows drop by more than this ratio")
+    args = parser.parse_args()
+
+    bp_root = load_xml(args.feed)
+    bp_products = bp_root.findall(".//products/product") or bp_root.findall(".//product")
+
+    sk_root = load_xml(args.description_feed)
+    sk_products = sk_root.findall(".//products/product") or sk_root.findall(".//product")
+
+    desc_by_url = {}
+    desc_by_mpn = {}
+    sk_html = 0
+    sk_skroutz_mentions = 0
+    for p in sk_products:
+        raw_desc = p.findtext("description") or ""
+        if re.search(r"<[^>]+>", raw_desc):
+            sk_html += 1
+        if "skroutz" in raw_desc.lower():
+            sk_skroutz_mentions += 1
+        desc = clean_description(raw_desc)
+        if not desc:
+            continue
+        link = text(p, "link")
+        if link:
+            desc_by_url.setdefault(link, desc)
+        mpn = text(p, "mpn")
+        if mpn:
+            desc_by_mpn.setdefault(norm_key(mpn), desc)
+
+    rows = []
+    seen_ids = set()
+    drop_reasons = Counter()
+    availability_counts = Counter()
+    matched_url = matched_mpn = unmatched = 0
+    gtin_valid = gtin_invalid = 0
+    title_truncated = 0
+    desc_equals_title = 0
+    dropped_rows = 0
+
+    for p in bp_products:
+        item_id = text(p, "productId")
+        title, was_truncated = cap_title(text(p, "title"))
+        url = text(p, "productURL")
+        image = text(p, "image")
+        brand = text(p, "brand")
+        mpn = text(p, "mpn")
+        price = format_price(text(p, "price"), args.currency)
+        availability = map_availability(text(p, "availability"), text(p, "stock"))
+
+        description = ""
+        if url and url in desc_by_url:
+            description = desc_by_url[url]
+            matched_url += 1
+        elif mpn and norm_key(mpn) in desc_by_mpn:
+            description = desc_by_mpn[norm_key(mpn)]
+            matched_mpn += 1
+        else:
+            unmatched += 1
+
+        reasons = []
+        if not item_id:
+            reasons.append("missing_item_id")
+        elif item_id in seen_ids:
+            reasons.append("duplicate_item_id")
+        if not title:
+            reasons.append("missing_title")
+        if not description:
+            reasons.append("missing_description")
+        if not url.startswith(("http://", "https://")):
+            reasons.append("missing_url")
+        if not brand:
+            reasons.append("missing_brand")
+        if not image.startswith(("http://", "https://")):
+            reasons.append("missing_image")
+        if availability not in VALID_AVAILABILITY or availability == "unknown":
+            reasons.append("invalid_availability")
+        if not price:
+            reasons.append("invalid_price")
+
+        if reasons:
+            dropped_rows += 1
+            drop_reasons.update(reasons)
+            continue
+
+        seen_ids.add(item_id)
+        if was_truncated:
+            title_truncated += 1
+        availability_counts[availability] += 1
+        if norm_key(description) == norm_key(text(p, "title")):
+            desc_equals_title += 1
+
+        row = {
+            "item_id": item_id,
+            "title": title,
+            "description": description,
+            "url": url,
+            "brand": brand,
+            "seller_name": args.seller_name,
+            "image_url": image,
+            "availability": availability,
+            "price": price,
+            "target_countries": [args.target_country],
+            "store_country": args.store_country,
+        }
+
+        extra_images = [text(p, "additional_image")] if False else [
+            (el.text or "").strip() for el in p.findall("additional_image")
+            if (el.text or "").strip().startswith(("http://", "https://"))
+        ]
+        if extra_images:
+            row["additional_image_urls"] = extra_images
+        category = text(p, "category_name")
+        if category:
+            row["category"] = category
+        if mpn:
+            row["mpn"] = mpn
+        ean_raw = text(p, "ean")
+        if ean_raw:
+            gtin = valid_gtin(ean_raw)
+            if gtin:
+                row["gtin"] = gtin
+                gtin_valid += 1
+            else:
+                gtin_invalid += 1
+
+        rows.append(row)
+
+    previous_rows = count_existing_rows(args.output)
+    safety_triggered = False
+    if previous_rows and len(rows) < previous_rows * (1 - args.max_drop_ratio):
+        safety_triggered = True
+        out_path = args.output + ".new"
+    else:
+        out_path = args.output
+
+    opener = gzip.open if out_path.endswith(".gz") else open
+    with opener(out_path, "wt", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "bestprice_products": len(bp_products),
+        "skroutz_products": len(sk_products),
+        "skroutz_descriptions_with_html": sk_html,
+        "skroutz_descriptions_mentioning_skroutz": sk_skroutz_mentions,
+        "description_matched_by_url": matched_url,
+        "description_matched_by_mpn": matched_mpn,
+        "description_unmatched": unmatched,
+        "valid_rows": len(rows),
+        "dropped_rows": dropped_rows,
+        "drop_reasons": dict(drop_reasons),
+        "availability_counts": dict(availability_counts),
+        "gtin_valid": gtin_valid,
+        "gtin_invalid_omitted": gtin_invalid,
+        "titles_truncated_to_150": title_truncated,
+        "description_equals_title": desc_equals_title,
+        "description_equals_title_share": round(desc_equals_title / len(rows), 4) if rows else 0,
+        "previous_output_rows": previous_rows,
+        "safety_triggered": safety_triggered,
+        "output_file": out_path,
+        "output_bytes": os.path.getsize(out_path),
+    }
+    with open(args.report, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, ensure_ascii=False, indent=2)
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if safety_triggered:
+        print(f"SAFETY: rows dropped >{args.max_drop_ratio:.0%} vs previous output; "
+              f"wrote {out_path} instead of replacing {args.output}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
