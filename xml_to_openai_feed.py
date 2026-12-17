@@ -10,7 +10,7 @@ ONLY from BestPrice. Description comes ONLY from Skroutz (its price_with_vat
 is never used). Join on product URL first, then on MPN.
 
 Standard library only. Usage (one line):
-python xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Noulis" -o chatgpt-products.jsonl.gz --google-output google-merchant.tsv --report report.json
+python xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Νούλης ΑΕ" -o chatgpt-products.jsonl.gz --google-output google-merchant.tsv --report report.json
 """
 
 import argparse
