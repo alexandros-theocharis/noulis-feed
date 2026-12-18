@@ -46,10 +46,13 @@ jobs:
           fi
           echo "Previous feed URL: $PAGES_URL"
           curl -fsSL "$PAGES_URL" -o public/chatgpt-products.jsonl.gz || echo "No previously published feed yet (first run)."
+          META_URL="${PAGES_URL%chatgpt-products.jsonl.gz}meta-catalog.tsv"
+          echo "Previous Meta feed URL: $META_URL"
+          curl -fsSL "$META_URL" -o public/meta-catalog.tsv || echo "No previously published Meta feed yet (first run)."
 
-      - name: Build feeds from live XMLs (ChatGPT JSONL + Google Merchant TSV)
+      - name: Build feeds from live XMLs (ChatGPT JSONL + Google Merchant TSV + Meta catalog TSV)
         run: |
-          python3 xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Νούλης ΑΕ" -o public/chatgpt-products.jsonl.gz --google-output public/google-merchant.tsv --report report.json
+          python3 xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Νούλης ΑΕ" -o public/chatgpt-products.jsonl.gz --google-output public/google-merchant.tsv --meta-output public/meta-catalog.tsv --report report.json
 
       - name: Verify output (full schema check on every row; failure keeps the old feed live)
         run: |
@@ -95,6 +98,29 @@ jobs:
               if r['gtin']:
                   assert r['gtin'].isdigit() and len(r['gtin']) in (8, 12, 13, 14), f"Bad gtin: {r['id']}"
           print(f"OK: Google TSV {len(grows)} rows, all checks passed")
+
+          # Meta catalog TSV checks: same catalog, Meta's format. The id is
+          # the shop SKU, matching the Meta Pixel's content_ids.
+          with open('public/meta-catalog.tsv', encoding='utf-8') as fh:
+              mrows = list(csv.DictReader(fh, delimiter='\t'))
+          assert len(mrows) == len(rows), f"Meta TSV row count {len(mrows)} != JSONL {len(rows)}"
+          m_availability = {"in stock", "out of stock", "preorder", "available for order", "discontinued"}
+          m_ids = Counter()
+          for r in mrows:
+              for col in ("id", "title", "description", "availability", "condition", "price", "link", "image_link", "brand"):
+                  assert r[col].strip(), f"Empty {col} in Meta row {r.get('id')}"
+              assert len(r['id']) <= 100, f"Meta id too long: {r['id']}"
+              assert len(r['title']) <= 200 and len(r['description']) <= 9999, f"Meta length breach: {r['id']}"
+              assert price_re.match(r['price']), f"Bad Meta price: {r['price']!r} ({r['id']})"
+              assert r['availability'] in m_availability, f"Bad Meta availability: {r['availability']!r} ({r['id']})"
+              assert r['condition'] == "new", f"Bad Meta condition: {r['id']}"
+              assert r['link'].startswith('https://') and r['image_link'].startswith('https://'), f"Bad Meta URL: {r['id']}"
+              if r['gtin']:
+                  assert r['gtin'].isdigit() and len(r['gtin']) in (8, 12, 13, 14), f"Bad Meta gtin: {r['id']}"
+              m_ids[r['id']] += 1
+          assert all(v == 1 for v in m_ids.values()), "Duplicate Meta id found"
+          assert set(m_ids) == set(ids), "Meta ids do not match ChatGPT item_ids"
+          print(f"OK: Meta TSV {len(mrows)} rows, all checks passed")
           PY
 
       - name: Add index page
@@ -102,7 +128,7 @@ jobs:
           cat > public/index.html <<'HTML'
           <!DOCTYPE html>
           <html lang="el"><head><meta charset="utf-8"><title>Noulis product feed</title></head>
-          <body><p>ChatGPT Business Hub product feed for noulis.gr: <a href="chatgpt-products.jsonl.gz">chatgpt-products.jsonl.gz</a></p><p>Google Merchant Center product feed: <a href="google-merchant.tsv">google-merchant.tsv</a></p></body></html>
+          <body><p>ChatGPT Business Hub product feed for noulis.gr: <a href="chatgpt-products.jsonl.gz">chatgpt-products.jsonl.gz</a></p><p>Google Merchant Center product feed: <a href="google-merchant.tsv">google-merchant.tsv</a></p><p>Meta catalog product feed: <a href="meta-catalog.tsv">meta-catalog.tsv</a></p></body></html>
           HTML
           touch public/.nojekyll
 
