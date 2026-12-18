@@ -2,15 +2,18 @@
 """Convert Noulis BestPrice + Skroutz XML feeds into a ChatGPT Business Hub
 product feed (.jsonl.gz), following developers.openai.com/commerce specs.
 Optionally also writes a Google Merchant Center feed (tab-delimited .tsv)
-from the same merged rows: Google does not accept JSON, so the same catalog
-is emitted in Google's text-feed format.
+and a Meta catalog feed (tab-delimited .tsv) from the same merged rows:
+neither Google nor Meta accepts JSON, so the same catalog is emitted in
+each channel's text-feed format. The Meta feed's id is the shop SKU, which
+is exactly what the Meta Pixel sends as content_ids, so catalog items match
+website events for Advantage+ catalog ads.
 
 Merge rule: price / availability / images / title / brand / category come
 ONLY from BestPrice. Description comes ONLY from Skroutz (its price_with_vat
 is never used). Join on product URL first, then on MPN.
 
 Standard library only. Usage (one line):
-python xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Νούλης ΑΕ" -o chatgpt-products.jsonl.gz --google-output google-merchant.tsv --report report.json
+python xml_to_openai_feed.py https://noulis.gr/feeder/bestprice.xml --description-feed https://noulis.gr/feeder/skroutz.xml --seller-name "Noulis" -o chatgpt-products.jsonl.gz --google-output google-merchant.tsv --report report.json
 """
 
 import argparse
@@ -217,6 +220,62 @@ GOOGLE_COLUMNS = [
     "google_product_category",
 ]
 
+# Meta catalog availability values use spaces ("in stock"), unlike Google's
+# underscores. "available for order" is Meta's value for items that can be
+# ordered but are not currently in stock, which matches our backorder rows.
+META_AVAILABILITY = {
+    "in_stock": "in stock",
+    "out_of_stock": "out of stock",
+    "pre_order": "preorder",
+    "backorder": "available for order",
+}
+
+
+def meta_description(description):
+    # Meta descriptions are plain text: a "<" before a number (e.g. "<60g")
+    # is a math symbol in our data, not HTML, but Meta may read it as
+    # markup. Spell it out. Meta also rejects all-capital descriptions;
+    # 64 of ours are title copies in capitals, so sentence-case those.
+    description = re.sub(r"<\s*(?=\d)", "κάτω από ", description)
+    letters = [c for c in description if c.isalpha()]
+    if len(letters) >= 20 and sum(1 for c in letters if c.isupper()) / len(letters) > 0.9:
+        description = description[:1].upper() + description[1:].lower()
+    return description
+
+
+def meta_row(row):
+    mpn = row.get("mpn", "")
+    # Same identifier rule as Google: BestPrice "mpn" repeats the shop SKU,
+    # so only a real, distinct MPN is emitted.
+    real_mpn = mpn if mpn and mpn != row["item_id"] else ""
+    description, promo_hits = strip_promo(row["description"])
+    description = meta_description(description)
+    title, title_hits = strip_promo(row["title"])
+    cells = {
+        "id": row["item_id"],
+        "title": title,
+        "description": description,
+        "availability": META_AVAILABILITY[row["availability"]],
+        "condition": "new",
+        "price": row["price"],
+        "link": row["url"],
+        "image_link": row["image_url"],
+        "brand": row["brand"],
+        "additional_image_link": ",".join(row.get("additional_image_urls", [])[:10]),
+        "gtin": row.get("gtin", ""),
+        "mpn": real_mpn,
+        "google_product_category": google_category(row.get("category", ""), row["title"]),
+        "product_type": row.get("category", ""),
+    }
+    return cells, promo_hits + title_hits
+
+
+META_COLUMNS = [
+    "id", "title", "description", "availability", "condition", "price",
+    "link", "image_link", "brand", "additional_image_link", "gtin", "mpn",
+    "google_product_category", "product_type",
+]
+
 
 def count_existing_tsv_rows(path):
     if not os.path.exists(path):
@@ -248,6 +307,8 @@ def main():
     parser.add_argument("-o", "--output", default="chatgpt-products.jsonl.gz")
     parser.add_argument("--google-output", default="",
                         help="Optional Google Merchant Center TSV output path")
+    parser.add_argument("--meta-output", default="",
+                        help="Optional Meta catalog TSV output path")
     parser.add_argument("--report", default="report.json")
     parser.add_argument("--currency", default="EUR")
     parser.add_argument("--target-country", default="GR")
@@ -423,6 +484,35 @@ def main():
         if g_safety:
             safety_triggered = True
 
+    meta_report = None
+    if args.meta_output:
+        m_previous = count_existing_tsv_rows(args.meta_output)
+        m_safety = bool(m_previous and len(rows) < m_previous * (1 - args.max_drop_ratio))
+        m_path = args.meta_output + ".new" if m_safety else args.meta_output
+        m_promo_stripped = 0
+        m_with_gtin = 0
+        m_availability = Counter()
+        with open(m_path, "wt", encoding="utf-8", newline="") as fh:
+            fh.write("\t".join(META_COLUMNS) + "\n")
+            for row in rows:
+                cells, hits = meta_row(row)
+                m_promo_stripped += hits
+                if cells["gtin"]:
+                    m_with_gtin += 1
+                m_availability[cells["availability"]] += 1
+                fh.write("\t".join(tsv_cell(cells[col]) for col in META_COLUMNS) + "\n")
+        meta_report = {
+            "meta_output_file": m_path,
+            "meta_output_bytes": os.path.getsize(m_path),
+            "meta_previous_rows": m_previous,
+            "meta_safety_triggered": m_safety,
+            "meta_rows_with_gtin": m_with_gtin,
+            "meta_availability_counts": dict(m_availability),
+            "meta_promo_phrases_stripped": m_promo_stripped,
+        }
+        if m_safety:
+            safety_triggered = True
+
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "bestprice_products": len(bp_products),
@@ -448,6 +538,8 @@ def main():
     }
     if google_report:
         report.update(google_report)
+    if meta_report:
+        report.update(meta_report)
     with open(args.report, "w", encoding="utf-8") as fh:
         json.dump(report, fh, ensure_ascii=False, indent=2)
 
